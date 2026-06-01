@@ -43,10 +43,59 @@ def create_schema(client: weaviate.Client) -> None:
     exists as the unified dense-embedding source and a backward-compat
     "full doc" view but does not participate in BM25.
     """
-    # TODO: if the class exists, delete it
-    # TODO: build the class definition dict with the 6 properties above
-    # TODO: client.schema.create_class(class_def)
-    raise NotImplementedError("create_schema is not yet implemented")
+    if client.schema.exists(CLASS_NAME):
+        client.schema.delete_class(CLASS_NAME)
+
+    class_def = {
+        "class": CLASS_NAME,
+        "vectorizer": "none",
+        "vectorIndexConfig": {"distance": "cosine"},
+        "properties": [
+            {
+                "name": "doc_id",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field",
+            },
+            {
+                "name": "subset",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field",
+            },
+            {
+                "name": "title",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "question_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "answer_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+            {
+                "name": "text",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": False,
+                "tokenization": "word",
+            },
+        ],
+    }
+    client.schema.create_class(class_def)
 
 
 def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
@@ -63,11 +112,30 @@ def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
     Returns the count of ingested objects (verify via Aggregate query, or
     simply track count as you ingest).
     """
-    # TODO: load the corpus from corpus_path (JSONL)
-    # TODO: batch-embed the texts (model.encode(texts, batch_size=64) for speed)
-    # TODO: ingest each row with vector + all 6 properties
-    # TODO: flush the batch and return the count
-    raise NotImplementedError("index_corpus is not yet implemented")
+    rows = []
+    with open(corpus_path) as f:
+        for line in f:
+            rows.append(json.loads(line))
+
+    texts = [row["text"] for row in rows]
+    embeddings = embedder.encode(texts, batch_size=64)
+
+    count = 0
+    with client.batch as batch:
+        for i, row in enumerate(rows):
+            vec = embeddings[i]
+            properties = {
+                "doc_id": row["id"],
+                "subset": row["subset"],
+                "title": row["title"],
+                "question_text": row["question_text"],
+                "answer_text": row["answer_text"],
+                "text": row["text"],
+            }
+            batch.add_data_object(properties, CLASS_NAME, vector=vec.tolist())
+            count += 1
+
+    return count
 
 
 def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
@@ -76,8 +144,9 @@ def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
     Use:
         client.query.get("Post", ["doc_id"]).with_bm25(query=query).with_limit(k).do()
     """
-    # TODO: run the BM25 query; extract doc_id values from response
-    raise NotImplementedError("bm25_search is not yet implemented")
+    response = client.query.get(CLASS_NAME, ["doc_id"]).with_bm25(query=query).with_limit(k).do()
+    doc_ids = [obj["doc_id"] for obj in response.get("data", {}).get("Get", {}).get(CLASS_NAME, [])]
+    return doc_ids
 
 
 def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[str]:
@@ -86,9 +155,15 @@ def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[
     Use:
         client.query.get("Post", ["doc_id"]).with_near_vector({"vector": qv}).with_limit(k).do()
     """
-    # TODO: embed the query (qv = embedder.encode(query).tolist())
-    # TODO: run the near_vector query; extract doc_id values
-    raise NotImplementedError("dense_search is not yet implemented")
+    qv = embedder.encode(query).tolist()
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_near_vector({"vector": qv})
+        .with_limit(k)
+        .do()
+    )
+    doc_ids = [obj["doc_id"] for obj in response.get("data", {}).get("Get", {}).get(CLASS_NAME, [])]
+    return doc_ids
 
 
 def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: float = 0.5) -> list[str]:
@@ -97,8 +172,15 @@ def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: 
     Use:
         client.query.get("Post", ["doc_id"]).with_hybrid(query=query, vector=qv, alpha=alpha).with_limit(k).do()
     """
-    # TODO: embed the query, run hybrid, extract doc_id values
-    raise NotImplementedError("hybrid_search is not yet implemented")
+    qv = embedder.encode(query).tolist()
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_hybrid(query=query, vector=qv, alpha=alpha)
+        .with_limit(k)
+        .do()
+    )
+    doc_ids = [obj["doc_id"] for obj in response.get("data", {}).get("Get", {}).get(CLASS_NAME, [])]
+    return doc_ids
 
 
 def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) -> dict:
@@ -120,7 +202,61 @@ def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) ->
           }
         }
     """
-    # TODO: load eval_path (JSONL); iterate rows
-    # TODO: for each row, call search_fn(query, k=max(k_values)); compute hit@5/hit@10/MRR
-    # TODO: aggregate across all rows; also split by query_type into by_type
-    raise NotImplementedError("evaluate_retriever is not yet implemented")
+    max_k = max(k_values)
+    rows = []
+    with open(eval_path) as f:
+        for line in f:
+            rows.append(json.loads(line))
+
+    hits_at_5 = []
+    hits_at_10 = []
+    mrrs = []
+    by_type = {"factoid": [], "paraphrastic": []}
+
+    for row in rows:
+        query = row["query"]
+        gold_doc_id = row["gold_doc_id"]
+        query_type = row.get("query_type", "unknown")
+
+        retrieved = search_fn(query, max_k)
+
+        hit_at_5 = 1 if gold_doc_id in retrieved[:5] else 0
+        hit_at_10 = 1 if gold_doc_id in retrieved[:10] else 0
+
+        if gold_doc_id in retrieved:
+            rank = retrieved.index(gold_doc_id) + 1
+            mrr = 1.0 / rank
+        else:
+            mrr = 0.0
+
+        hits_at_5.append(hit_at_5)
+        hits_at_10.append(hit_at_10)
+        mrrs.append(mrr)
+
+        if query_type in by_type:
+            by_type[query_type].append((hit_at_5, hit_at_10, mrr))
+
+    recall_at_5 = sum(hits_at_5) / len(hits_at_5) if hits_at_5 else 0.0
+    recall_at_10 = sum(hits_at_10) / len(hits_at_10) if hits_at_10 else 0.0
+    mean_mrr = sum(mrrs) / len(mrrs) if mrrs else 0.0
+
+    by_type_result = {}
+    for qtype, values in by_type.items():
+        if values:
+            h5 = sum(v[0] for v in values) / len(values)
+            h10 = sum(v[1] for v in values) / len(values)
+            mrr_mean = sum(v[2] for v in values) / len(values)
+        else:
+            h5 = h10 = mrr_mean = 0.0
+        by_type_result[qtype] = {
+            "recall@5": h5,
+            "recall@10": h10,
+            "mrr": mrr_mean,
+        }
+
+    return {
+        "recall@5": recall_at_5,
+        "recall@10": recall_at_10,
+        "mrr": mean_mrr,
+        "by_type": by_type_result,
+    }
